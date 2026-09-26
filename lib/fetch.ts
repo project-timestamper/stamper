@@ -1,5 +1,16 @@
 export const PAGES_BASE = "https://project-timestamper.github.io/timestamper"
 
+/** HTTP failure from {@link download}. The message stays stable for logs. */
+export class DownloadError extends Error {
+  readonly status: number
+
+  constructor(status: number, statusText: string, url: string) {
+    super(`download failed: ${status} ${statusText} (${url})`)
+    this.name = "DownloadError"
+    this.status = status
+  }
+}
+
 export type ByteRange = {
   offset: number;
   length: number;
@@ -48,9 +59,7 @@ export async function download(
       )
     }
   } else if (!response.ok) {
-    throw new Error(
-      `download failed: ${response.status} ${response.statusText} (${url})`
-    )
+    throw new DownloadError(response.status, response.statusText, url)
   }
   const body = Buffer.from(await response.arrayBuffer())
   if (range !== undefined && body.length !== range.length) {

@@ -33,7 +33,7 @@ type CliArgs = {
   cache: string;
   collection: string;
   command: Command;
-  /** 0-based index into captures of the URL, newest first. */
+  /** 0-based index into captures that have a digest, newest first. */
   capture: number | null;
   /** Write the verified capture payload here. */
   download: string | null;
@@ -61,8 +61,9 @@ const usage = (): void => {
 
             Collections: ${collectionNames().join(", ")}.
 
---capture N Verify the Nth most recent Common Crawl capture of <url>
-            (N is 0-based; the default is 0, the newest capture). Requires
+--capture N Verify the Nth most recent Common Crawl capture of <url> that
+            has a payload digest (N is 0-based; the default is 0, the newest
+            such capture). Revisits are skipped. Requires
             --collection ${COMMON_CRAWL_COLLECTION}. Checks the capture's CDX
             block against that crawl's shard hash list and .ots proof, then
             checks the WARC payload SHA-1 against the CDX digest.

@@ -10,7 +10,7 @@
  */
 import { createHash } from "node:crypto"
 import { gunzipSync } from "node:zlib"
-import { download } from "./fetch.ts"
+import { DownloadError, download } from "./fetch.ts"
 import { hashListContains } from "./hashlist.ts"
 import { errorMessage, isRecord } from "./util.ts"
 import {
@@ -19,6 +19,9 @@ import {
 } from "./verify-ots.ts"
 
 const INDEX_BASE = "https://index.commoncrawl.org"
+/** Gateway and rate-limit responses from the CDX index are usually transient. */
+const CDX_ATTEMPTS = 5
+const CDX_RETRY_STATUSES = new Set([408, 429, 500, 502, 503, 504])
 const DATA_BASE = "https://data.commoncrawl.org"
 const COLLINFO_URL = "https://index.commoncrawl.org/collinfo.json"
 const BLOCKS_BASE =
@@ -204,7 +207,7 @@ export const lookupCdxBlocks = async (
   endpoint.searchParams.set("showPagedIndex", "true")
   endpoint.searchParams.set("page", String(page))
   console.log(`looking up CDX blocks for ${url} in ${crawl}`)
-  const body = await download(endpoint.toString())
+  const body = await withCdxRetries(() => download(endpoint.toString()))
   const blocks = parseNdjson(body.toString("utf8")).map(parseCdxBlock)
   if (blocks.length === 0) {
     throw new Error(`no CDX blocks for "${url}" in ${crawl}`)
@@ -500,8 +503,38 @@ const cdxEndpoint = (
   return endpoint.toString()
 }
 
+const sleep = (ms: number): Promise<void> =>
+  new Promise((resolve) => {
+    setTimeout(resolve, ms)
+  })
+
+/**
+ * The CDX index often answers 502/503/504. Retry those, and network failures
+ * that never produced a status. Other HTTP errors are permanent.
+ */
+const withCdxRetries = async <T>(run: () => Promise<T>): Promise<T> => {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await run()
+    } catch (err: unknown) {
+      const retryable =
+        err instanceof DownloadError
+          ? CDX_RETRY_STATUSES.has(err.status)
+          : true
+      if (!retryable || attempt >= CDX_ATTEMPTS) {
+        throw err
+      }
+      const waitSec = 2 ** (attempt - 1)
+      console.log(
+        `${errorMessage(err)}; retrying in ${waitSec}s (attempt ${attempt + 1} of ${CDX_ATTEMPTS})`
+      )
+      await sleep(waitSec * 1000)
+    }
+  }
+}
+
 const cdxText = async (url: string): Promise<string | null> => {
-  const body = await download(url, { missingOk: true })
+  const body = await withCdxRetries(() => download(url, { missingOk: true }))
   if (body === null || body.length === 0) {
     return null
   }
@@ -629,7 +662,8 @@ export type VerifiedRecentCapture = {
 }
 
 /**
- * Verify the nth most recent capture of a URL (0 is the newest).
+ * Verify the nth most recent capture of a URL that has a payload digest
+ * (0 is the newest). Revisits, which omit the digest, are not counted.
  * Crawls are searched from newest to oldest; their time ranges do not overlap.
  */
 export const verifyNthRecentCapture = async (opts: {
@@ -645,9 +679,15 @@ export const verifyNthRecentCapture = async (opts: {
   let seen = 0
   let selected: { crawl: string; capture: CdxCapture } | null = null
   for (const crawl of crawls) {
-    const captures = await listCdxCaptures(crawl, opts.url)
-    captures.sort((a, b) => b.timestamp.localeCompare(a.timestamp))
-    console.log(`${crawl}: ${captures.length} capture(s) of ${opts.url}`)
+    const listed = await listCdxCaptures(crawl, opts.url)
+    const captures = listed
+      .filter((capture) => capture.digest !== undefined)
+      .sort((a, b) => b.timestamp.localeCompare(a.timestamp))
+    const skipped = listed.length - captures.length
+    const skipNote = skipped === 0 ? "" : `, ${skipped} revisit(s) skipped`
+    console.log(
+      `${crawl}: ${captures.length} capture(s) of ${opts.url}${skipNote}`
+    )
     if (remaining < captures.length) {
       const capture = captures[remaining]
       if (capture === undefined) {
