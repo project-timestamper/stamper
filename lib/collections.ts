@@ -29,6 +29,7 @@ export const COLLECTIONS: Readonly<Record<string, CollectionMeta>> = {
     prefixHexDigits: 3,
     gunzipBeforeHash: true,
   },
+  pdb_files: { hashName: "sha256", hashBytes: 32, prefixHexDigits: 3 },
 }
 
 export const DEFAULT_COLLECTION = "wikiart_works"
