@@ -1,5 +1,10 @@
+import { mkdir, rm, writeFile } from "node:fs/promises"
 import path from "node:path"
 import { fileURLToPath } from "node:url"
+import {
+  COMMON_CRAWL_COLLECTION,
+  verifyNthRecentCapture,
+} from "./lib/common_crawl.ts"
 import {
   DEFAULT_COLLECTION,
   collectionNames,
@@ -17,16 +22,21 @@ import {
   isTorrentWorkTarget,
   isWorkTarget,
   resolveCollection,
+  saveTorrentFiles,
 } from "./lib/work.ts"
 
 const here = path.dirname(fileURLToPath(import.meta.url))
 
-type Command = "checkpoint" | "hashlist" | "work"
+type Command = "checkpoint" | "hashlist" | "work" | "capture"
 
 type CliArgs = {
   cache: string;
   collection: string;
   command: Command;
+  /** 0-based index into captures of the URL, newest first. */
+  capture: number | null;
+  /** Write the verified capture payload here. */
+  download: string | null;
   target: string;
   help: boolean;
 }
@@ -34,7 +44,8 @@ type CliArgs = {
 const usage = (): void => {
   console.error(`Usage:
   npx tsx verify.ts [--cache DIR] <hashlist>
-  npx tsx verify.ts [--cache DIR] [--collection NAME] <url|magnet|.torrent-url>
+  npx tsx verify.ts [--cache DIR] [--collection NAME] [--download=PATH] <url|magnet|.torrent-url>
+  npx tsx verify.ts [--cache DIR] --collection ${COMMON_CRAWL_COLLECTION} [--capture N] [--download=PATH] <url>
   npx tsx verify.ts checkpoint
 
 <hashlist>  Verify a Project Timestamper hash list file against <hashlist>.ots.
@@ -50,6 +61,19 @@ const usage = (): void => {
 
             Collections: ${collectionNames().join(", ")}.
 
+--capture N Verify the Nth most recent Common Crawl capture of <url>
+            (N is 0-based; the default is 0, the newest capture). Requires
+            --collection ${COMMON_CRAWL_COLLECTION}. Checks the capture's CDX
+            block against that crawl's shard hash list and .ots proof, then
+            checks the WARC payload SHA-1 against the CDX digest.
+
+--download=PATH
+            Save the verified content to PATH. HTTP collections write the
+            hashed bytes (gunzipped when the collection requires it). A
+            one-file torrent is copied to PATH; a multi-file torrent is
+            copied into PATH as a directory. A Common Crawl capture writes
+            its payload.
+
 checkpoint  Walk every header from genesis to the SPV checkpoint.
 `)
 }
@@ -59,6 +83,8 @@ const parseArgs = (argv: string[]): CliArgs => {
     cache: path.join(here, "cache"),
     collection: DEFAULT_COLLECTION,
     command: "hashlist",
+    capture: null,
+    download: null,
     target: "my_file",
     help: false,
   }
@@ -82,6 +108,28 @@ const parseArgs = (argv: string[]): CliArgs => {
       }
       args.collection = name
       i += 1
+    } else if (a === "--capture") {
+      const raw = argv[i + 1]
+      if (raw === undefined) {
+        throw new Error("--capture requires a 0-based index")
+      }
+      const index = Number(raw)
+      if (!Number.isInteger(index) || index < 0) {
+        throw new Error(`--capture requires a 0-based index, got "${raw}"`)
+      }
+      args.capture = index
+      i += 1
+    } else if (a === "--download" || a.startsWith("--download=")) {
+      const raw = a.startsWith("--download=")
+        ? a.slice("--download=".length)
+        : argv[i + 1]
+      if (!a.startsWith("--download=")) {
+        i += 1
+      }
+      if (raw === undefined || raw === "") {
+        throw new Error("--download requires a path")
+      }
+      args.download = raw
     } else if (a === "-h" || a === "--help") {
       args.help = true
     } else {
@@ -89,13 +137,62 @@ const parseArgs = (argv: string[]): CliArgs => {
     }
   }
   const first = rest[0]
+  if (args.collection === COMMON_CRAWL_COLLECTION) {
+    if (args.capture === null) {
+      args.capture = 0
+    }
+    if (rest.length > 1) {
+      throw new Error(`${COMMON_CRAWL_COLLECTION} expects a single URL`)
+    }
+    if (!args.help && first === undefined) {
+      throw new Error(`${COMMON_CRAWL_COLLECTION} requires a URL`)
+    }
+    if (first !== undefined) {
+      args.target = first
+    }
+    args.command = "capture"
+    return args
+  }
+  if (args.capture !== null) {
+    throw new Error(
+      `--capture requires --collection ${COMMON_CRAWL_COLLECTION}`
+    )
+  }
   if (first === "checkpoint") {
     args.command = "checkpoint"
   } else if (first !== undefined) {
     args.target = first
     args.command = isWorkTarget(first) ? "work" : "hashlist"
   }
+  if (
+    args.download !== null &&
+    args.command !== "work" &&
+    args.command !== "capture"
+  ) {
+    throw new Error("--download requires a work URL or a Common Crawl capture")
+  }
   return args
+}
+
+const cmdCapture = async (args: CliArgs): Promise<void> => {
+  if (args.capture === null) {
+    throw new Error("--capture requires a 0-based index")
+  }
+  const verified = await verifyNthRecentCapture({
+    url: args.target,
+    index: args.capture,
+    cacheDir: args.cache,
+  })
+  const { capture, attestation } = verified
+  if (args.download !== null) {
+    const dest = path.resolve(args.download)
+    await mkdir(path.dirname(dest), { recursive: true })
+    await writeFile(dest, verified.payload)
+    console.log(`saved ${verified.payload.length} bytes to ${dest}`)
+  }
+  console.log(
+    `Success! Capture ${args.capture} (${capture.url} at ${capture.timestamp}) is in ${verified.crawl}, its CDX block is attested by Bitcoin block ${attestation.height} (${attestation.hash}) as of ${formatTime(attestation.time)}, and the WARC payload SHA-1 matches ${verified.warcDigest}`
+  )
 }
 
 const cmdCheckpoint = async (): Promise<void> => {
@@ -130,9 +227,13 @@ const cmdWork = async (args: CliArgs): Promise<void> => {
     console.log(`downloading ${args.target}`)
   }
 
+  const downloadPath =
+    args.download === null ? undefined : path.resolve(args.download)
   const digested = await digestWork(args.target, meta, {
     cacheDir: args.cache,
     collectionName: name,
+    outputPath:
+      isTorrentWorkTarget(args.target, meta) ? undefined : downloadPath,
   })
   if (digested.kind === "torrent") {
     console.log(
@@ -148,15 +249,35 @@ const cmdWork = async (args: CliArgs): Promise<void> => {
   console.log(`${meta.hashName} = ${hex}`)
 
   console.log(`fetching hash list for prefix...`)
-  const { prefix, attestation } = await attestDigest({
-    digest: digested.digest,
-    baseUrl,
-    meta,
-    cacheDir: args.cache,
-  })
-  console.log(
-    `Success! The work's ${meta.hashName} is in ${prefix}, and Bitcoin block ${attestation.height} (${attestation.hash}) attests that hash list existed as of ${formatTime(attestation.time)}`
-  )
+  try {
+    const { prefix, attestation } = await attestDigest({
+      digest: digested.digest,
+      baseUrl,
+      meta,
+      cacheDir: args.cache,
+    })
+    if (downloadPath !== undefined && digested.kind === "http") {
+      console.log(`saved ${digested.hashedBytes} bytes to ${downloadPath}`)
+    }
+    if (downloadPath !== undefined && digested.kind === "torrent") {
+      await saveTorrentFiles(
+        digested.filePaths,
+        digested.downloadDir,
+        downloadPath
+      )
+      console.log(
+        `saved ${digested.filePaths.length} torrent file(s) to ${downloadPath}`
+      )
+    }
+    console.log(
+      `Success! The work's ${meta.hashName} is in ${prefix}, and Bitcoin block ${attestation.height} (${attestation.hash}) attests that hash list existed as of ${formatTime(attestation.time)}`
+    )
+  } catch (err) {
+    if (downloadPath !== undefined && digested.kind === "http") {
+      await rm(downloadPath, { force: true })
+    }
+    throw err
+  }
 }
 
 const main = async (): Promise<void> => {
@@ -167,6 +288,8 @@ const main = async (): Promise<void> => {
   }
   if (args.command === "checkpoint") {
     await cmdCheckpoint()
+  } else if (args.command === "capture") {
+    await cmdCapture(args)
   } else if (args.command === "work") {
     await cmdWork(args)
   } else {

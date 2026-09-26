@@ -1,6 +1,11 @@
 import { createHash } from "node:crypto"
+import { once } from "node:events"
+import { createWriteStream, type WriteStream } from "node:fs"
+import { copyFile, mkdir, rm } from "node:fs/promises"
 import path from "node:path"
-import { gunzipSync } from "node:zlib"
+import { Readable } from "node:stream"
+import { pipeline } from "node:stream/promises"
+import { createGunzip } from "node:zlib"
 import {
   lookupCollection,
   type CollectionMeta,
@@ -30,6 +35,7 @@ export type DigestTorrentWorkResult = {
   kind: "torrent";
   digest: Buffer;
   downloadDir: string;
+  filePaths: string[];
 }
 
 export type DigestWorkResult = DigestHttpWorkResult | DigestTorrentWorkResult
@@ -47,19 +53,98 @@ export const isTorrentWorkTarget = (
 ): boolean =>
   isMagnetUri(target) || (isTorrentCollection(meta) && isHttpUrl(target))
 
-/** Download an HTTP(S) work and hash it per collection rules. */
+/**
+ * Download an HTTP(S) work and hash it per collection rules.
+ * Streams the body (and optional gunzip) so large genomes are not held as one
+ * Buffer — Node's Hash.update rejects a single chunk larger than ~2 GiB
+ * ("data is too long").
+ */
 export const digestHttpWork = async (
   url: string,
-  meta: CollectionMeta
+  meta: CollectionMeta,
+  opts?: { outputPath?: string }
 ): Promise<DigestHttpWorkResult> => {
-  const bytes = await download(url)
-  const payload = meta.gunzipBeforeHash ? gunzipSync(bytes) : bytes
+  const response = await fetch(url, {
+    headers: { "user-agent": "stamper/0.1 (Project Timestamper verifier)" },
+    redirect: "follow",
+  })
+  if (!response.ok) {
+    throw new Error(
+      `download failed: ${response.status} ${response.statusText} (${url})`
+    )
+  }
+  if (response.body === null) {
+    throw new Error(`download failed: empty body (${url})`)
+  }
+
+  const hash = createHash(meta.hashName)
+  let downloadedBytes = 0
+  let hashedBytes = 0
+  const gunzipped = Boolean(meta.gunzipBeforeHash)
+  const outputPath = opts?.outputPath
+  let output: WriteStream | null = null
+  if (outputPath !== undefined) {
+    await mkdir(path.dirname(path.resolve(outputPath)), { recursive: true })
+    output = createWriteStream(outputPath)
+  }
+
+  const source = Readable.fromWeb(response.body)
+  const countDownload = async function* (
+    chunks: AsyncIterable<Buffer | Uint8Array>
+  ): AsyncGenerator<Buffer | Uint8Array> {
+    for await (const chunk of chunks) {
+      downloadedBytes += chunk.byteLength
+      yield chunk
+    }
+  }
+  const sinkHash = async function* (
+    chunks: AsyncIterable<Buffer | Uint8Array>
+  ): AsyncGenerator<never> {
+    for await (const chunk of chunks) {
+      hashedBytes += chunk.byteLength
+      hash.update(chunk)
+      if (output !== null && !output.write(chunk)) {
+        await once(output, "drain")
+      }
+    }
+  }
+
+  const removeOutput = async (): Promise<void> => {
+    if (output !== null) {
+      output.destroy()
+      output = null
+    }
+    if (outputPath !== undefined) {
+      await rm(outputPath, { force: true })
+    }
+  }
+
+  try {
+    if (gunzipped) {
+      await pipeline(source, countDownload, createGunzip(), sinkHash)
+    } else {
+      await pipeline(source, countDownload, sinkHash)
+    }
+    if (output !== null) {
+      const stream = output
+      await new Promise<void>((resolve, reject) => {
+        stream.once("error", reject)
+        stream.end(() => {
+          resolve()
+        })
+      })
+    }
+  } catch (err) {
+    await removeOutput()
+    throw err
+  }
+
   return {
     kind: "http",
-    digest: createHash(meta.hashName).update(payload).digest(),
-    downloadedBytes: bytes.length,
-    hashedBytes: payload.length,
-    gunzipped: Boolean(meta.gunzipBeforeHash),
+    digest: hash.digest(),
+    downloadedBytes,
+    hashedBytes,
+    gunzipped,
   }
 }
 
@@ -90,6 +175,31 @@ export const digestTorrentWork = async (
     kind: "torrent",
     digest: infoHash,
     downloadDir: opts.downloadDir,
+    filePaths: downloaded.filePaths,
+  }
+}
+
+/** Copy verified torrent files to dest. One file is copied as dest; several files land inside dest. */
+export const saveTorrentFiles = async (
+  filePaths: string[],
+  downloadDir: string,
+  dest: string
+): Promise<void> => {
+  const only = filePaths[0]
+  if (filePaths.length === 1 && only !== undefined) {
+    await mkdir(path.dirname(path.resolve(dest)), { recursive: true })
+    await copyFile(only, dest)
+    return
+  }
+  await mkdir(dest, { recursive: true })
+  for (const filePath of filePaths) {
+    const rel = path.relative(downloadDir, filePath)
+    if (rel.startsWith("..") || path.isAbsolute(rel)) {
+      throw new Error(`torrent file ${filePath} is outside ${downloadDir}`)
+    }
+    const target = path.join(dest, rel)
+    await mkdir(path.dirname(target), { recursive: true })
+    await copyFile(filePath, target)
   }
 }
 
@@ -100,7 +210,7 @@ export const digestTorrentWork = async (
 export const digestWork = async (
   target: string,
   meta: CollectionMeta,
-  opts: { cacheDir: string; collectionName?: string }
+  opts: { cacheDir: string; collectionName?: string; outputPath?: string }
 ): Promise<DigestWorkResult> => {
   if (isTorrentWorkTarget(target, meta)) {
     return digestTorrentWork(target, meta, {
@@ -109,7 +219,7 @@ export const digestWork = async (
     })
   }
 
-  return digestHttpWork(target, meta)
+  return digestHttpWork(target, meta, { outputPath: opts.outputPath })
 }
 
 /** Resolve collection name (for metadata) and fetch base URL. */
