@@ -104,6 +104,11 @@ export class ElectrumClient {
   private socket: tls.TLSSocket | null = null
   private buf = ""
   private nextId = 1
+  private closed = false
+  private ready = false
+  private connectPromise: Promise<void> | null = null
+  private connectTimer: ReturnType<typeof setTimeout> | null = null
+  private failConnect: ((err: Error) => void) | null = null
   private readonly pending = new Map<number, PendingCall>()
 
   constructor({
@@ -120,32 +125,64 @@ export class ElectrumClient {
     return `${this.host}:${this.port}`
   }
 
+  isClosed(): boolean {
+    return this.closed
+  }
+
   connect(): Promise<void> {
-    if (this.socket) {
+    if (this.ready) {
       return Promise.resolve()
     }
-    return new Promise((resolve, reject) => {
+    if (this.closed) {
+      return Promise.reject(new Error(`closed ${this.label()}`))
+    }
+    if (this.connectPromise) {
+      return this.connectPromise
+    }
+    this.connectPromise = new Promise((resolve, reject) => {
       const socket = tls.connect({
         host: this.host,
         port: this.port,
         servername: this.host,
       })
-      const onError = (err: Error) => {
-        cleanup()
+      this.socket = socket
+      let settled = false
+      const fail = (err: Error) => {
+        if (settled) {
+          return
+        }
+        settled = true
+        this.failConnect = null
+        if (this.connectTimer) {
+          clearTimeout(this.connectTimer)
+          this.connectTimer = null
+        }
+        this.ready = false
         reject(err)
       }
-      const timer = setTimeout(() => {
+      this.failConnect = fail
+      this.connectTimer = setTimeout(() => {
         socket.destroy()
-        onError(new Error(`connect timeout ${this.label()}`))
+        fail(new Error(`connect timeout ${this.label()}`))
       }, this.timeoutMs)
-      const cleanup = () => {
-        clearTimeout(timer)
-        socket.off("error", onError)
-      }
-      socket.once("error", onError)
+      socket.once("error", fail)
       socket.once("secureConnect", () => {
-        cleanup()
-        this.socket = socket
+        if (settled) {
+          return
+        }
+        settled = true
+        if (this.connectTimer) {
+          clearTimeout(this.connectTimer)
+          this.connectTimer = null
+        }
+        this.failConnect = null
+        socket.off("error", fail)
+        if (this.closed) {
+          socket.destroy()
+          reject(new Error(`closed ${this.label()}`))
+          return
+        }
+        this.ready = true
         socket.setEncoding("utf8")
         socket.on("data", (chunk: string) => {
           this.onData(chunk)
@@ -154,18 +191,27 @@ export class ElectrumClient {
           this.failAll(err)
         })
         socket.on("close", () => {
+          this.ready = false
           this.failAll(new Error(`closed ${this.label()}`))
         })
         resolve()
       })
     })
+    return this.connectPromise
   }
 
   close(): void {
-    if (this.socket) {
-      this.socket.destroy()
-      this.socket = null
+    this.closed = true
+    this.ready = false
+    if (this.connectTimer) {
+      clearTimeout(this.connectTimer)
+      this.connectTimer = null
     }
+    const socket = this.socket
+    this.socket = null
+    socket?.destroy(new Error(`closed ${this.label()}`))
+    this.failConnect?.(new Error(`closed ${this.label()}`))
+    this.failConnect = null
     this.failAll(new Error(`closed ${this.label()}`))
   }
 
@@ -256,23 +302,65 @@ export const connectSome = async (
   servers: readonly ElectrumServer[],
   { min = 2, timeoutMs }: ConnectOptions = {}
 ): Promise<ElectrumClient[]> => {
+  const target = Math.min(Math.max(min, 1), servers.length)
   const clients: ElectrumClient[] = []
   const errors: string[] = []
-  for (const server of servers) {
-    const client = new ElectrumClient({
-      ...server,
-      timeoutMs,
-    })
-    try {
-      await client.connect()
-      await client.handshake()
-      clients.push(client)
-      if (clients.length >= min && clients.length >= Math.min(3, servers.length)) {
-        break
+  const pending: ElectrumClient[] = []
+  if (servers.length === 0) {
+    throw new Error("no Electrum servers configured")
+  }
+
+  await new Promise<void>((resolve) => {
+    let settled = 0
+    let finished = false
+    const finish = () => {
+      if (finished) {
+        return
       }
-    } catch (err) {
-      errors.push(`${server.host}: ${errorMessage(err)}`)
-      client.close()
+      finished = true
+      resolve()
+    }
+    const take = (client: ElectrumClient) => {
+      if (clients.length >= target) {
+        client.close()
+        return
+      }
+      clients.push(client)
+      if (clients.length >= target) {
+        finish()
+      }
+    }
+    for (const server of servers) {
+      const client = new ElectrumClient({
+        ...server,
+        timeoutMs,
+      })
+      pending.push(client)
+      client.connect()
+        .then(() => client.handshake())
+        .then(() => {
+          take(client)
+        })
+        .catch((err: unknown) => {
+          if (!client.isClosed()) {
+            errors.push(`${server.host}: ${errorMessage(err)}`)
+            client.close()
+          }
+        })
+        .finally(() => {
+          settled++
+          if (settled === servers.length) {
+            finish()
+          }
+        })
+    }
+  })
+
+  if (clients.length >= target) {
+    for (const client of pending) {
+      if (!clients.includes(client)) {
+        client.close()
+      }
     }
   }
   if (clients.length === 0) {

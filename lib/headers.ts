@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto"
 import fs from "node:fs"
 import path from "node:path"
-import { type ElectrumClient } from "./electrum.ts"
+import { DEFAULT_SERVERS, ElectrumClient } from "./electrum.ts"
 import { errorMessage } from "./util.ts"
 
 export const HEADER_SIZE = 80
@@ -406,121 +406,240 @@ export const verifyCheckpoint = async (
   }
 }
 
-type TipSample = {
+const QUORUM = 3
+const RECENT_SECONDS = 24 * 60 * 60
+
+type TipProbe = {
   client: ElectrumClient;
   height: number;
-  hex: string;
+  tipHeader: BlockHeader;
+}
+
+type HeaderQuorum = {
+  height: number;
+  header: BlockHeader;
+  downloader: TipProbe;
+  matches: number;
+}
+
+const headerIsRecent = (header: BlockHeader, nowSec: number): boolean =>
+  header.time >= nowSec - RECENT_SECONDS
+
+const findRecentQuorum = async (
+  { timeoutMs, log }: { timeoutMs: number; log: LogFn }
+): Promise<HeaderQuorum> => {
+  const freshTips: TipProbe[] = []
+  const clients: ElectrumClient[] = []
+  const quorum = await new Promise<HeaderQuorum | null>((resolve, reject) => {
+    let open = DEFAULT_SERVERS.length
+    let chain: Promise<void> = Promise.resolve()
+    let finished = false
+    const finish = (value: HeaderQuorum | null) => {
+      if (finished) {
+        return
+      }
+      finished = true
+      resolve(value)
+    }
+    const agree = async (fresh: TipProbe[]): Promise<HeaderQuorum | null> => {
+      const nowSec = Math.floor(Date.now() / 1000)
+      const ranked = [...fresh].sort((a, b) => a.height - b.height)
+      const anchor = ranked[ranked.length - QUORUM]
+      if (anchor === undefined) {
+        return null
+      }
+      const height = anchor.height
+      const reachable = fresh.filter((probe) => probe.height >= height)
+      const groups = new Map<string, { header: BlockHeader; members: TipProbe[] }>()
+      await Promise.all(reachable.map(async (probe) => {
+        try {
+          const { raw } = await probe.client.getHeaders(height, 1)
+          const header = parseHeader(raw, 0)
+          if (!headerIsRecent(header, nowSec)) {
+            return
+          }
+          const group = groups.get(header.id) ?? { header, members: [] }
+          group.members.push(probe)
+          groups.set(header.id, group)
+        } catch (err) {
+          if (!probe.client.isClosed()) {
+            log(`header ${height} failed ${probe.client.label()}: ${errorMessage(err)}`)
+          }
+        }
+      }))
+      let best: { header: BlockHeader; members: TipProbe[] } | null = null
+      for (const group of groups.values()) {
+        if (group.members.length < QUORUM) {
+          continue
+        }
+        if (best === null || group.members.length > best.members.length) {
+          best = group
+        }
+      }
+      if (best === null) {
+        return null
+      }
+      const downloader = best.members.reduce((chosen, probe) =>
+        probe.height > chosen.height ? probe : chosen
+      )
+      return {
+        height,
+        header: best.header,
+        downloader,
+        matches: best.members.length,
+      }
+    }
+    const enqueue = () => {
+      chain = chain.then(async () => {
+        if (finished) {
+          return
+        }
+        const nowSec = Math.floor(Date.now() / 1000)
+        const fresh = freshTips.filter((probe) => headerIsRecent(probe.tipHeader, nowSec))
+        if (fresh.length >= QUORUM) {
+          const found = await agree(fresh)
+          if (found) {
+            const keep = new Set([found.downloader.client])
+            for (const client of clients) {
+              if (!keep.has(client)) {
+                client.close()
+              }
+            }
+            log(
+              `${found.matches} servers agree on block ${found.height} (${found.header.id}) at ${new Date(found.header.time * 1000).toISOString()}`
+            )
+            finish(found)
+            return
+          }
+        }
+        if (open === 0) {
+          finish(null)
+        }
+      }).catch((err: unknown) => {
+        if (!finished) {
+          finished = true
+          reject(err instanceof Error ? err : new Error(String(err)))
+        }
+      })
+    }
+    for (const server of DEFAULT_SERVERS) {
+      const client = new ElectrumClient({ ...server, timeoutMs })
+      clients.push(client)
+      void (async () => {
+        try {
+          await client.connect()
+          await client.handshake()
+          if (finished || client.isClosed()) {
+            client.close()
+            return
+          }
+          const tip = await client.getTip()
+          if (finished || client.isClosed()) {
+            client.close()
+            return
+          }
+          const tipHeader = parseHeader(Buffer.from(tip.hex, "hex"), 0)
+          log(`tip ${client.label()} height=${tip.height}`)
+          freshTips.push({ client, height: tip.height, tipHeader })
+        } catch (err) {
+          if (!client.isClosed()) {
+            log(`tip failed ${client.label()}: ${errorMessage(err)}`)
+            client.close()
+          }
+        } finally {
+          open--
+          enqueue()
+        }
+      })()
+    }
+  })
+  if (quorum === null) {
+    for (const client of clients) {
+      client.close()
+    }
+    throw new Error(
+      `need ${QUORUM} Electrum servers to agree on a header from the last 24 hours`
+    )
+  }
+  return quorum
 }
 
 export const syncHeaders = async (
   store: HeaderStore,
-  clients: ElectrumClient[],
-  { log = console.error }: { log?: LogFn } = {}
+  { log = console.error, timeoutMs = 120_000 }: { log?: LogFn; timeoutMs?: number } = {}
 ): Promise<HeaderChain> => {
-  const tips: TipSample[] = []
-  for (const client of clients) {
-    try {
-      const tip = await client.getTip()
-      tips.push({ client, ...tip })
-      log(`tip ${client.label()} height=${tip.height}`)
-    } catch (err) {
-      log(`tip failed ${client.label()}: ${errorMessage(err)}`)
-    }
-  }
-  if (tips.length === 0) {
-    throw new Error("could not read chain tip from any Electrum server")
-  }
-  tips.sort((a, b) => b.height - a.height)
-  const bestTip = tips[0]
-  if (bestTip === undefined) {
-    throw new Error("could not read chain tip from any Electrum server")
-  }
-  const targetHeight = bestTip.height
+  const quorum = await findRecentQuorum({ timeoutMs, log })
+  const downloader = quorum.downloader.client
+  const targetHeight = quorum.downloader.height
   if (targetHeight < CHECKPOINT.height) {
+    downloader.close()
     throw new Error("server tip is below the checkpoint")
   }
 
-  let chain = store.load()
-  if (chain.count > 0) {
-    log(`cache has ${chain.count} headers from ${chain.startHeight}`)
-    chain.verifyRange(chain.tipHeight, chain.tipHeight)
-  }
+  try {
+    let chain = store.load()
+    if (chain.count > 0) {
+      log(`cache has ${chain.count} headers from ${chain.startHeight}`)
+      chain.verifyRange(chain.tipHeight, chain.tipHeight)
+    }
 
-  let have = chain.tipHeight + 1
-  if (have < CHECKPOINT.height) {
-    have = CHECKPOINT.height
-  }
-  if (have > targetHeight + 1) {
-    const keep = (targetHeight - chain.startHeight + 1) * HEADER_SIZE
-    chain = new HeaderChain(
-      Buffer.from(chain.buf.subarray(0, keep)),
-      chain.startHeight
-    )
-    fs.writeFileSync(store.binPath, chain.buf)
-    have = targetHeight + 1
-  }
-
-  const downloader =
-    tips.find((t) => t.height >= targetHeight - 2)?.client ?? bestTip.client
-  log(`downloading headers ${have}..${targetHeight} from ${downloader.label()}`)
-
-  let buf = chain.buf
-  let len = chain.buf.length
-  const view = (): HeaderChain =>
-    new HeaderChain(buf.subarray(0, len), CHECKPOINT.height)
-  const grow = (piece: Buffer): void => {
-    if (len + piece.length > buf.length) {
-      const n = Buffer.allocUnsafe(
-        Math.max(buf.length * 2, len + piece.length, 1024 * 1024)
+    let have = chain.tipHeight + 1
+    if (have < CHECKPOINT.height) {
+      have = CHECKPOINT.height
+    }
+    if (have > targetHeight + 1) {
+      const keep = (targetHeight - chain.startHeight + 1) * HEADER_SIZE
+      chain = new HeaderChain(
+        Buffer.from(chain.buf.subarray(0, keep)),
+        chain.startHeight
       )
-      buf.copy(n, 0, 0, len)
-      buf = n
+      fs.writeFileSync(store.binPath, chain.buf)
+      have = targetHeight + 1
     }
-    piece.copy(buf, len)
-    len += piece.length
-  }
 
-  if (have <= targetHeight) {
-    await downloadRange(
-      downloader,
-      have,
-      targetHeight,
-      (piece, start, got) => {
-        grow(piece)
-        view().verifyRange(start, start + got - 1)
-        store.append(piece)
-      },
-      { log }
-    )
-  }
+    log(`downloading headers ${have}..${targetHeight} from ${downloader.label()}`)
 
-  chain = new HeaderChain(Buffer.from(view().buf), CHECKPOINT.height)
-  store.writeMeta(chain)
-
-  const checkHeights = [
-    CHECKPOINT.height,
-    Math.floor((CHECKPOINT.height + targetHeight) / 2),
-    targetHeight,
-  ].filter((h, i, arr) => arr.indexOf(h) === i)
-  for (let i = 1; i < tips.length; i++) {
-    const peer = tips[i]?.client
-    if (peer === undefined) {
-      continue
-    }
-    for (const height of checkHeights) {
-      try {
-        const { raw } = await peer.getHeaders(height, 1)
-        const local = chain.at(height)
-        const remote = parseHeader(raw, 0)
-        if (!local.hash.equals(remote.hash)) {
-          throw new Error(
-            `${peer.label()} disagrees at height ${height}: ${remote.id} vs ${local.id}`
-          )
-        }
-      } catch (err) {
-        log(`cross-check ${peer.label()}@${height}: ${errorMessage(err)}`)
+    let buf = chain.buf
+    let len = chain.buf.length
+    const view = (): HeaderChain =>
+      new HeaderChain(buf.subarray(0, len), CHECKPOINT.height)
+    const grow = (piece: Buffer): void => {
+      if (len + piece.length > buf.length) {
+        const n = Buffer.allocUnsafe(
+          Math.max(buf.length * 2, len + piece.length, 1024 * 1024)
+        )
+        buf.copy(n, 0, 0, len)
+        buf = n
       }
+      piece.copy(buf, len)
+      len += piece.length
     }
+
+    if (have <= targetHeight) {
+      await downloadRange(
+        downloader,
+        have,
+        targetHeight,
+        (piece, start, got) => {
+          grow(piece)
+          view().verifyRange(start, start + got - 1)
+          store.append(piece)
+        },
+        { log }
+      )
+    }
+
+    chain = new HeaderChain(Buffer.from(view().buf), CHECKPOINT.height)
+    store.writeMeta(chain)
+
+    const agreed = chain.at(quorum.height)
+    if (agreed.id !== quorum.header.id) {
+      throw new Error(
+        `header at ${quorum.height} is ${agreed.id}, but the servers agreed on ${quorum.header.id}`
+      )
+    }
+    return chain
+  } finally {
+    downloader.close()
   }
-  return chain
 }

@@ -17,7 +17,7 @@ export const withClients = async <T>(
   fn: (clients: ElectrumClient[]) => Promise<T>
 ): Promise<T> => {
   const clients = await connectSome(DEFAULT_SERVERS, {
-    min: 2,
+    min: 3,
     timeoutMs: 120_000,
   })
   console.error(`connected to ${clients.length} Electrum server(s)`)
@@ -105,7 +105,7 @@ export const verifyDetachedOts = async (
     } else {
       console.log(`header cache ends at ${chain.tipHeight}; need block ${neededHeight}`)
     }
-    chain = await withClients((clients) => syncHeaders(store, clients))
+    chain = await syncHeaders(store)
   }
 
   let best: OtsVerifySuccess | null = null
