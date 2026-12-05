@@ -14,7 +14,7 @@ import {
   collectionNames,
 } from "./lib/collections.ts"
 import { verifyCheckpoint } from "./lib/headers.ts"
-import { errorMessage } from "./lib/util.ts"
+import { errorMessage, log, logError } from "./lib/util.ts"
 import {
   formatTime,
   verifyDetachedOts,
@@ -48,7 +48,7 @@ type CliArgs = {
 }
 
 const usage = (): void => {
-  console.error(`Usage:
+  logError(`Usage:
   npx tsx verify.ts [--cache DIR] <hashlist>
   npx tsx verify.ts [--cache DIR] [--collection NAME] [--download=PATH] <url|magnet|.torrent-url>
   npx tsx verify.ts [--cache DIR] --collection ${COMMON_CRAWL_COLLECTION} [--capture N] [--download=PATH] <url>
@@ -247,9 +247,9 @@ const cmdCapture = async (args: CliArgs): Promise<void> => {
     const dest = path.resolve(args.download)
     await mkdir(path.dirname(dest), { recursive: true })
     await writeFile(dest, verified.payload)
-    console.log(`saved ${verified.payload.length} bytes to ${dest}`)
+    log(`saved ${verified.payload.length} bytes to ${dest}`)
   }
-  console.log(
+  log(
     `Success! Capture ${args.capture} (${capture.url} at ${capture.timestamp}) is in ${verified.crawl}, its CDX block is attested by Bitcoin block ${attestation.height} (${attestation.hash}) as of ${formatTime(attestation.time)}, and the WARC payload SHA-1 matches ${verified.warcDigest}`
   )
 }
@@ -267,17 +267,17 @@ const cmdWayback = async (args: CliArgs): Promise<void> => {
     const dest = path.resolve(args.download)
     await mkdir(path.dirname(dest), { recursive: true })
     await writeFile(dest, verified.payload)
-    console.log(`saved ${verified.payload.length} bytes to ${dest}`)
+    log(`saved ${verified.payload.length} bytes to ${dest}`)
   }
   const { capture, attestation } = verified
-  console.log(
+  log(
     `Success! Capture ${capture.timestamp} (${capture.url}) is in ${verified.item}, its CDX SHA-1 is attested by Bitcoin block ${attestation.height} (${attestation.hash}) as of ${formatTime(attestation.time)}, and the payload SHA-1 matches ${verified.contentDigest}`
   )
 }
 
 const cmdCheckpoint = async (): Promise<void> => {
   const result = await withClients((clients) => verifyCheckpoint(clients))
-  console.log(
+  log(
     `Checkpoint is real: block ${result.height} ${result.hash} at ${formatTime(result.time)}`
   )
 }
@@ -288,23 +288,23 @@ const cmdHashlist = async (args: CliArgs): Promise<void> => {
     filePath,
     cacheDir: args.cache,
   })
-  console.log(
+  log(
     `Success! Bitcoin block ${best.height} (${best.hash}) attests the hash list existed as of ${formatTime(best.time)}`
   )
 }
 
 const cmdWork = async (args: CliArgs): Promise<void> => {
   const { name, baseUrl, meta } = resolveCollection(args.collection)
-  console.log(
+  log(
     `collection ${name}: ${meta.hashName}, ${meta.hashBytes} bytes/hash, prefix ${meta.prefixHexDigits} hex digits`
   )
 
   if (isTorrentWorkTarget(args.target, meta)) {
-    console.log(
+    log(
       `downloading torrent content via WebTorrent -> ${path.join(args.cache, "torrents")}`
     )
   } else {
-    console.log(`downloading ${args.target}`)
+    log(`downloading ${args.target}`)
   }
 
   const downloadPath =
@@ -316,19 +316,19 @@ const cmdWork = async (args: CliArgs): Promise<void> => {
       isTorrentWorkTarget(args.target, meta) ? undefined : downloadPath,
   })
   if (digested.kind === "torrent") {
-    console.log(
+    log(
       `torrent content matches infohash ${digested.digest.toString("hex")}`
     )
   } else if (digested.gunzipped) {
-    console.log(
+    log(
       `gunzipped ${digested.downloadedBytes} -> ${digested.hashedBytes} bytes before hashing`
     )
   }
 
   const hex = digested.digest.toString("hex")
-  console.log(`${meta.hashName} = ${hex}`)
+  log(`${meta.hashName} = ${hex}`)
 
-  console.log(`fetching hash list for prefix...`)
+  log(`fetching hash list for prefix...`)
   try {
     const { prefix, attestation } = await attestDigest({
       digest: digested.digest,
@@ -337,7 +337,7 @@ const cmdWork = async (args: CliArgs): Promise<void> => {
       cacheDir: args.cache,
     })
     if (downloadPath !== undefined && digested.kind === "http") {
-      console.log(`saved ${digested.hashedBytes} bytes to ${downloadPath}`)
+      log(`saved ${digested.hashedBytes} bytes to ${downloadPath}`)
     }
     if (downloadPath !== undefined && digested.kind === "torrent") {
       await saveTorrentFiles(
@@ -345,11 +345,11 @@ const cmdWork = async (args: CliArgs): Promise<void> => {
         digested.downloadDir,
         downloadPath
       )
-      console.log(
+      log(
         `saved ${digested.filePaths.length} torrent file(s) to ${downloadPath}`
       )
     }
-    console.log(
+    log(
       `Success! The work's ${meta.hashName} is in ${prefix}, and Bitcoin block ${attestation.height} (${attestation.hash}) attests that hash list existed as of ${formatTime(attestation.time)}`
     )
   } catch (err) {
@@ -385,6 +385,6 @@ main()
     process.exit(0)
   })
   .catch((err: unknown) => {
-    console.error(errorMessage(err))
+    logError(errorMessage(err))
     process.exit(1)
   })

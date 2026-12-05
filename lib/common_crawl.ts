@@ -12,7 +12,7 @@ import { createHash } from "node:crypto"
 import { gunzipSync } from "node:zlib"
 import { DownloadError, download } from "./fetch.ts"
 import { hashListContains } from "./hashlist.ts"
-import { errorMessage, isRecord } from "./util.ts"
+import { errorMessage, isRecord, log } from "./util.ts"
 import {
   verifyDetachedOts,
   type OtsVerifySuccess,
@@ -206,13 +206,13 @@ export const lookupCdxBlocks = async (
   endpoint.searchParams.set("output", "json")
   endpoint.searchParams.set("showPagedIndex", "true")
   endpoint.searchParams.set("page", String(page))
-  console.log(`looking up CDX blocks for ${url} in ${crawl}`)
+  log(`looking up CDX blocks for ${url} in ${crawl}`)
   const body = await withCdxRetries(() => download(endpoint.toString()))
   const blocks = parseNdjson(body.toString("utf8")).map(parseCdxBlock)
   if (blocks.length === 0) {
     throw new Error(`no CDX blocks for "${url}" in ${crawl}`)
   }
-  console.log(
+  log(
     `CDX API returned ${blocks.length} block(s): ${blocks.map((block) => block.part).join(", ")}`
   )
   return blocks
@@ -340,21 +340,21 @@ export const digestCdxBlock = async (
   assertCrawlId(crawl)
   shardName(block.part)
   const url = `${DATA_BASE}/cc-index/collections/${crawl}/indexes/${block.part}`
-  console.log(
+  log(
     `downloading CDX block ${block.part} (${block.length} bytes at offset ${block.offset})`
   )
   const bytes = await download(url, {
     range: { offset: block.offset, length: block.length },
   })
   const digest = createHash("sha256").update(bytes).digest()
-  console.log(`sha256 = ${digest.toString("hex")}`)
+  log(`sha256 = ${digest.toString("hex")}`)
   const captures = parseCdxCaptures(bytes)
   const first = captures[0]
   if (first === undefined) {
     throw new Error("CDX block contained no captures")
   }
   assertBlockStartsAt(block, first)
-  console.log(`gunzipped CDX block contains ${captures.length} captures`)
+  log(`gunzipped CDX block contains ${captures.length} captures`)
   return { digest, captures }
 }
 
@@ -381,10 +381,10 @@ export const attestCdxShard = async (opts: {
     throw new Error(`digest not found in ${listUrl}`)
   }
   const hashCount = list.length / HASH_BYTES
-  console.log(
+  log(
     `digest found in ${listUrl} (found among ${hashCount} hashes)`
   )
-  console.log("verifying OTS proof...")
+  log("verifying OTS proof...")
   const otsBytes = await download(`${listUrl}.ots`)
   return verifyDetachedOts({
     fileBytes: list,
@@ -440,7 +440,7 @@ export const verifyWarcCapture = async (
     )
   }
   const url = `${DATA_BASE}/${capture.filename}`
-  console.log(
+  log(
     `downloading WARC ${capture.filename} (${capture.length} bytes at offset ${capture.offset})`
   )
   const compressed = await download(url, {
@@ -485,7 +485,7 @@ export const verifyWarcCapture = async (
       `WARC payload SHA-1 ${digest} does not match CDX digest ${expected}`
     )
   }
-  console.log(`payload sha1 ${digest} matches CDX digest`)
+  log(`payload sha1 ${digest} matches CDX digest`)
   return { sha1, digest, payload }
 }
 
@@ -525,7 +525,7 @@ const withCdxRetries = async <T>(run: () => Promise<T>): Promise<T> => {
         throw err
       }
       const waitSec = 2 ** (attempt - 1)
-      console.log(
+      log(
         `${errorMessage(err)}; retrying in ${waitSec}s (attempt ${attempt + 1} of ${CDX_ATTEMPTS})`
       )
       await sleep(waitSec * 1000)
@@ -685,7 +685,7 @@ export const verifyNthRecentCapture = async (opts: {
       .sort((a, b) => b.timestamp.localeCompare(a.timestamp))
     const skipped = listed.length - captures.length
     const skipNote = skipped === 0 ? "" : `, ${skipped} revisit(s) skipped`
-    console.log(
+    log(
       `${crawl}: ${captures.length} capture(s) of ${opts.url}${skipNote}`
     )
     if (remaining < captures.length) {
@@ -704,7 +704,7 @@ export const verifyNthRecentCapture = async (opts: {
       `capture index ${opts.index} is past the last of ${seen} captures of "${opts.url}"`
     )
   }
-  console.log(
+  log(
     `capture ${opts.index} is ${selected.crawl} ${selected.capture.timestamp} ${selected.capture.url}`
   )
   const located = await locateCapture(selected.crawl, selected.capture)

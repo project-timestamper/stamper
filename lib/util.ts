@@ -4,5 +4,13 @@ export const errorMessage = (err: unknown): string =>
 export const stamped = (message: string): string =>
   `${new Date().toISOString()} ${message}`
 
+export const log = (message: string): void => {
+  console.log(stamped(message))
+}
+
+export const logError = (message: string): void => {
+  console.error(stamped(message))
+}
+
 export const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null

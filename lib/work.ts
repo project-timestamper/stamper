@@ -18,6 +18,7 @@ import {
   isMagnetUri,
   verifyTorrentContent,
 } from "./torrent.ts"
+import { log } from "./util.ts"
 import {
   verifyDetachedOts,
   type OtsVerifySuccess,
@@ -261,17 +262,17 @@ export const attestDigest = async (opts: {
   }
   const hex = digest.toString("hex")
   const prefix = hex.slice(0, meta.prefixHexDigits).toUpperCase()
-  console.log(`prefix = ${prefix}`)
+  log(`prefix = ${prefix}`)
   const listUrl = `${baseUrl}/${prefix}`
   const list = await download(listUrl)
   if (!hashListContains(list, digest, meta.hashBytes)) {
     throw new Error(`digest not found in ${listUrl}`)
   }
   const hashCount = list.length / meta.hashBytes
-  console.log(
+  log(
     `digest found in ${listUrl} (found among ${hashCount} hashes)`
   )
-  console.log('verifying OTS proof...')
+  log("verifying OTS proof...")
   const otsUrl = `${listUrl}.ots`
   const otsBytes = await download(otsUrl)
   const attestation = await verifyDetachedOts({

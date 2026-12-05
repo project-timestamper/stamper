@@ -5,7 +5,7 @@ import path from "node:path"
 import bencode from "bencode"
 import parseTorrent from "parse-torrent"
 import WebTorrent from "webtorrent"
-import { isRecord } from "./util.ts"
+import { isRecord, log } from "./util.ts"
 
 const PIECE_HASH_BYTES = 20
 
@@ -341,9 +341,9 @@ export const downloadTorrent = async (
   source: string,
   opts: { downloadDir: string }
 ): Promise<TorrentDownload> => {
-  console.log(`fetching torrent metainfo from ${source}`)
+  log(`fetching torrent metainfo from ${source}`)
   const { addArg, expectedInfoHash } = await resolveTorrentSource(source)
-  console.log(`infohash ${expectedInfoHash}`)
+  log(`infohash ${expectedInfoHash}`)
   await fs.mkdir(opts.downloadDir, { recursive: true })
 
   const client = new WebTorrent() as unknown as WebTorrentClient

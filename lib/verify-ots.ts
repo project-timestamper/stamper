@@ -3,7 +3,7 @@ import fs from "node:fs"
 import { connectSome, DEFAULT_SERVERS, type ElectrumClient } from "./electrum.ts"
 import { CHECKPOINT, HeaderStore, syncHeaders } from "./headers.ts"
 import { hashData, isBitcoinLeaf, isPendingLeaf, parseOts } from "./ots.ts"
-import { stamped } from "./util.ts"
+import { log, logError } from "./util.ts"
 
 export type OtsVerifySuccess = {
   height: number;
@@ -21,7 +21,7 @@ export const withClients = async <T>(
     min: 2,
     timeoutMs: 120_000,
   })
-  console.error(stamped(`connected to ${clients.length} Electrum server(s)`))
+  logError(`connected to ${clients.length} Electrum server(s)`)
   try {
     return await fn(clients)
   } finally {
@@ -65,10 +65,8 @@ export const verifyDetachedOts = async (
 
   const ots = parseOts(otsData)
   const fileDigest = hashData(fileData, ots.hashName)
-  console.log(
-    stamped(`${ots.hashName}(${label}) = ${fileDigest.toString("hex")}`)
-  )
-  console.log(stamped(`ots file digest                 = ${ots.fileDigest.toString("hex")}`))
+  log(`${ots.hashName}(${label}) = ${fileDigest.toString("hex")}`)
+  log(`ots file digest                 = ${ots.fileDigest.toString("hex")}`)
   if (!fileDigest.equals(ots.fileDigest)) {
     throw new Error("file hash does not match the digest in the .ots proof")
   }
@@ -103,7 +101,7 @@ export const verifyDetachedOts = async (
     const header = chain.at(attestation.height)
     const match = msg.equals(header.merkleRoot)
     if (match) {
-      console.log(stamped(`OK  Bitcoin block ${attestation.height} merkle root matches`))
+      log(`OK  Bitcoin block ${attestation.height} merkle root matches`)
       if (best === null || attestation.height < best.height) {
         best = {
           height: attestation.height,
@@ -112,8 +110,8 @@ export const verifyDetachedOts = async (
         }
       }
     } else {
-      console.log(
-        stamped(`FAIL Bitcoin block ${attestation.height}: proof root ${msg.toString("hex")} != header ${header.merkleRoot.toString("hex")}`)
+      log(
+        `FAIL Bitcoin block ${attestation.height}: proof root ${msg.toString("hex")} != header ${header.merkleRoot.toString("hex")}`
       )
     }
   }
