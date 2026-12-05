@@ -94,7 +94,20 @@ export const verifyDetachedOts = async (
   }
 
   const store = new HeaderStore(cacheDir)
-  const chain = await withClients((clients) => syncHeaders(store, clients))
+  const neededHeight = Math.max(
+    ...bitcoinAttestations.map(({ attestation }) => attestation.height)
+  )
+  let chain = store.load()
+  if (chain.tipHeight >= neededHeight) {
+    log(`header cache covers block ${neededHeight}; skipping Electrum`)
+  } else {
+    if (chain.count === 0) {
+      log(`no header cache; need block ${neededHeight}`)
+    } else {
+      log(`header cache ends at ${chain.tipHeight}; need block ${neededHeight}`)
+    }
+    chain = await withClients((clients) => syncHeaders(store, clients))
+  }
 
   let best: OtsVerifySuccess | null = null
   for (const { msg, attestation } of bitcoinAttestations) {
