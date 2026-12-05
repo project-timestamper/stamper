@@ -18,7 +18,6 @@ import {
   fetchCapture,
   type WaybackCapture,
 } from "./internet-archive.ts"
-import { log } from "./util.ts"
 import { verifyDetachedOts, type OtsVerifySuccess } from "./verify-ots.ts"
 
 export { captureUrl, type WaybackCapture }
@@ -353,18 +352,18 @@ export const verifyWaybackCapture = async (opts: {
   mapBase?: string;
 }): Promise<VerifiedWaybackCapture> => {
   const resolved = await resolveWaybackTimestamp(opts.url, opts.timestamp)
-  log(
+  console.log(
     `item ${resolved.item} capture ${resolved.timestamp} ${resolved.url}`,
   )
   const key = createHash("sha256").update(resolved.item).digest()
   const prefix = key.subarray(0, PREFIX_HEX / 2).toString("hex").toUpperCase()
   const base = (opts.mapBase ?? WAYBACK_MAP_BASE).replace(/\/$/, "")
   const listUrl = `${base}/${prefix}`
-  log(`prefix = ${prefix}`)
+  console.log(`prefix = ${prefix}`)
   const list = await download(listUrl)
   const cdxSha1 = lookupPartitionCdxSha1(list, resolved.item)
-  log(`cdx sha1 ${cdxSha1.toString("hex")}`)
-  log("verifying OTS proof...")
+  console.log(`cdx sha1 ${cdxSha1.toString("hex")}`)
+  console.log("verifying OTS proof...")
   const attestation = await verifyDetachedOts({
     fileBytes: list,
     otsBytes: await download(`${listUrl}.ots`),
@@ -373,7 +372,7 @@ export const verifyWaybackCapture = async (opts: {
   })
 
   const cdxUrl = cdxDownloadUrl(resolved.item)
-  log(`downloading ${cdxUrl}`)
+  console.log(`downloading ${cdxUrl}`)
   const gzipped = await downloadExact(cdxUrl)
   const downloadedSha1 = createHash("sha1").update(gzipped).digest()
   if (!downloadedSha1.equals(cdxSha1)) {
@@ -397,7 +396,7 @@ export const verifyWaybackCapture = async (opts: {
       `payload SHA-1 ${contentDigest} does not match CDX digest ${expectedDigest}`,
     )
   }
-  log(`payload sha1 ${contentDigest} matches CDX digest`)
+  console.log(`payload sha1 ${contentDigest} matches CDX digest`)
   return {
     item: resolved.item,
     src: resolved.src,

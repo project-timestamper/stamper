@@ -23,4 +23,8 @@ jobs:
         run: npm run lint
 
       - name: Test
-        run: npm test
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y moreutils
+          set -o pipefail
+          npm test 2>&1 | ts -s

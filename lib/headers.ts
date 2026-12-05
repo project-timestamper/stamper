@@ -2,7 +2,7 @@ import { createHash } from "node:crypto"
 import fs from "node:fs"
 import path from "node:path"
 import { type ElectrumClient } from "./electrum.ts"
-import { errorMessage, stamped } from "./util.ts"
+import { errorMessage } from "./util.ts"
 
 export const HEADER_SIZE = 80
 export const RETARGET_INTERVAL = 2016
@@ -35,10 +35,6 @@ export type BlockHeader = {
 }
 
 export type LogFn = (message: string) => void
-
-const stampLog = (log: LogFn): LogFn => (message) => {
-  log(stamped(message))
-}
 
 export const compactToTarget = (bits: number): bigint => {
   const exp = bits >>> 24
@@ -340,9 +336,8 @@ export type CheckpointProof = {
 
 export const verifyCheckpoint = async (
   clients: ElectrumClient[],
-  { log: rawLog = console.error }: { log?: LogFn } = {}
+  { log = console.error }: { log?: LogFn } = {}
 ): Promise<CheckpointProof> => {
-  const log = stampLog(rawLog)
   const downloader = clients[0]
   if (downloader === undefined) {
     throw new Error("no Electrum servers")
@@ -420,9 +415,8 @@ type TipSample = {
 export const syncHeaders = async (
   store: HeaderStore,
   clients: ElectrumClient[],
-  { log: rawLog = console.error }: { log?: LogFn } = {}
+  { log = console.error }: { log?: LogFn } = {}
 ): Promise<HeaderChain> => {
-  const log = stampLog(rawLog)
   const tips: TipSample[] = []
   for (const client of clients) {
     try {
