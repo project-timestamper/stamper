@@ -9,13 +9,12 @@ const cacheDir = path.join(here, "cache")
 
 /**
  * Captures whose aggregate `.cdx.gz` is public and whose item is in the
- * published wayback_cdx_map. Capture index 0 is the newest row.
+ * published wayback_cdx_map. The 14-digit timestamp names the row.
  */
 const SAMPLES = [
   {
     name: "URLTeam Gleam-It fuel-line product photo",
     url: "https://gleamitproducts.com.au/wp-content/uploads/2025/03/gleamit-fuel-line-20l-150x150.jpg",
-    index: 0,
     item: "archiveteam_urls_20250901205613_4c748c6d",
     timestamp: "20250901205451",
     digest: "LP4IE23RSSJYGZSOHBVMDUC4XVZC6U26",
@@ -24,7 +23,6 @@ const SAMPLES = [
   {
     name: "URLTeam 11thframe.com HTML article",
     url: "https://www.11thframe.com/news/article/12680/PBA-Tour-titles-as-of-Aug-31-2025-the-complete-historical-list?filter=all",
-    index: 0,
     item: "archiveteam_urls_20250901205613_4c748c6d",
     timestamp: "20250901205521",
     digest: "JDC4REXM2OXF5YY6FQGRM22REGZ6SE76",
@@ -33,7 +31,6 @@ const SAMPLES = [
   {
     name: "URLTeam 22on1.com JavaScript",
     url: "https://www.22on1.com/wp-content/plugins/Ultimate_VC_Addons/assets/min-js/ultimate_bg.min.js",
-    index: 0,
     item: "archiveteam_urls_20250901000038_b0bdc8ac",
     timestamp: "20250831234958",
     digest: "3XXVUNNS7KA542GG6QUJKJ5X2V5NXNJ7",
@@ -42,7 +39,6 @@ const SAMPLES = [
   {
     name: "ArchiveBot French Wikipedia Antonov An-225",
     url: "https://fr.m.wikipedia.org/wiki/Antonov_An-225",
-    index: 15,
     item: "archiveteam_archivebot_go_20200408000002",
     timestamp: "20200407175254",
     digest: "M7FEBGTLTFGAALHV2AKSTKZUHKKIP4YW",
@@ -58,7 +54,7 @@ for (const sample of SAMPLES) {
       const verified = await verifyWaybackCapture({
         url: sample.url,
         cacheDir,
-        index: sample.index ?? 0,
+        timestamp: sample.timestamp,
       })
       assert.equal(verified.item, sample.item)
       assert.equal(verified.capture.timestamp, sample.timestamp)

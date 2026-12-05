@@ -1,7 +1,8 @@
 /**
  * Verify a Wayback capture back to the timestamped aggregate CDX.
  *
- * The CDX API supplies a timestamp. Its filename field does not name the
+ * The caller supplies the 14-digit capture time. The CDX API confirms
+ * that row. Its filename field does not name the
  * item, so the next request is the identity capture. A HEAD is enough:
  * `x-archive-src` is `{item}/{warc}`, and the item name is the text before
  * the first slash. SHA-256 of that name selects a partition of
@@ -24,8 +25,6 @@ export { captureUrl, type WaybackCapture }
 const CDX_API = "https://web.archive.org/cdx/search/cdx"
 const USER_AGENT = "stamper/0.1 (Project Timestamper verifier)"
 const ATTEMPTS = 5
-/** CDX rows fetched per page while walking newest-first. */
-const RECENT_CAPTURES = 10
 const RETRY_STATUSES = new Set([408, 429, 500, 502, 503, 504])
 const RECORD_BYTES = 52
 const KEY_BYTES = 32
@@ -111,29 +110,45 @@ const parseCdxRows = (data: unknown): WaybackCapture[] => {
   return captures
 }
 
-/**
- * Recent CDX captures of `url`, newest first. A negative `limit` asks CDX
- * for that many rows from the end. Each `url` is the CDX `original`, which
- * may differ from the query (http versus https, or a trailing slash).
- */
-export const lookupCdxCaptures = async (
-  url: string,
-  limit = 1,
-  to?: string,
-): Promise<WaybackCapture[]> => {
-  requireHttpUrl(url)
-  if (!Number.isInteger(limit) || limit < 1) {
-    throw new Error(`invalid limit ${limit}`)
+const requireTimestamp = (timestamp: string): void => {
+  if (!/^\d{14}$/.test(timestamp)) {
+    throw new Error(`invalid timestamp ${timestamp}`)
   }
+}
+
+const sameUrl = (a: string, b: string): boolean => {
+  if (a === b) {
+    return true
+  }
+  try {
+    const left = new URL(a)
+    const right = new URL(b)
+    left.hash = ""
+    right.hash = ""
+    return left.href === right.href
+  } catch {
+    return false
+  }
+}
+
+/**
+ * The CDX row for `url` at one 14-digit capture time. `from` and `to` are
+ * that exact second. Rows come back oldest first, so this timestamp is the
+ * name of the row rather than a position in the list.
+ */
+export const lookupCdxAt = async (
+  url: string,
+  timestamp: string,
+): Promise<WaybackCapture> => {
+  requireHttpUrl(url)
+  requireTimestamp(timestamp)
   const params = new URLSearchParams({
     url,
+    from: timestamp,
+    to: timestamp,
     output: "json",
     fl: "timestamp,original",
-    limit: `-${limit}`,
   })
-  if (to !== undefined) {
-    params.set("to", to)
-  }
   const requestUrl = `${CDX_API}?${params}`
   const response = await fetchWithRetries(requestUrl, {
     headers: { "user-agent": USER_AGENT, accept: "application/json" },
@@ -142,17 +157,14 @@ export const lookupCdxCaptures = async (
     throw new Error(`cdx lookup failed: ${response.status} (${requestUrl})`)
   }
   const data: unknown = await response.json()
-  return parseCdxRows(data)
-}
-
-/** Most recent CDX capture of `url`. */
-export const lookupCdxCapture = async (url: string): Promise<WaybackCapture> => {
-  const captures = await lookupCdxCaptures(url, 1)
-  const capture = captures[0]
-  if (capture === undefined) {
-    throw new Error("no wayback captures")
+  const captures = parseCdxRows(data).filter(
+    (capture) => capture.timestamp === timestamp,
+  )
+  const match = captures.find((capture) => sameUrl(capture.url, url))
+  if (match === undefined) {
+    throw new Error(`no wayback capture of "${url}" at ${timestamp}`)
   }
-  return capture
+  return match
 }
 
 const itemFromSrc = (src: string): string => {
@@ -192,65 +204,14 @@ export const lookupWaybackItem = async (
   }
 }
 
-const captureKey = (capture: WaybackCapture): string =>
-  `${capture.timestamp} ${capture.url}`
-
 /**
- * The nth most recent capture of `url` that names an archive.org item.
- * `index` 0 is the newest. A Save Page Now row whose `x-archive-src` is
- * only a WARC filename is skipped and does not count.
+ * The archive.org item that holds `url` at `timestamp`.
+ * A Save Page Now row whose `x-archive-src` is only a WARC filename throws.
  */
-export const resolveNthWaybackItem = async (
+export const resolveWaybackTimestamp = async (
   url: string,
-  index: number,
-): Promise<WaybackItem> => {
-  if (!Number.isInteger(index) || index < 0) {
-    throw new Error(`invalid capture index ${String(index)}`)
-  }
-  const seen = new Set<string>()
-  let resolved = 0
-  let skipped = 0
-  let to: string | undefined
-  let last = "no wayback captures"
-  for (;;) {
-    const batch = await lookupCdxCaptures(url, RECENT_CAPTURES, to)
-    let fresh = 0
-    for (const capture of batch) {
-      const key = captureKey(capture)
-      if (seen.has(key)) {
-        continue
-      }
-      seen.add(key)
-      fresh += 1
-      try {
-        const item = await lookupWaybackItem(capture)
-        if (resolved === index) {
-          const skipNote = skipped === 0 ? "" : `, ${skipped} unfiled capture(s) skipped`
-          console.log(
-            `capture ${index} is ${item.timestamp} ${item.url}${skipNote}`,
-          )
-          return item
-        }
-        resolved += 1
-      } catch (err: unknown) {
-        skipped += 1
-        last = err instanceof Error ? err.message : String(err)
-      }
-    }
-    const oldest = batch[batch.length - 1]
-    if (fresh === 0 || oldest === undefined || batch.length < RECENT_CAPTURES) {
-      break
-    }
-    to = oldest.timestamp
-  }
-  throw new Error(
-    `capture index ${index} is past the last of ${resolved} captures of "${url}" (${last})`,
-  )
-}
-
-/** Newest capture of `url` that names an archive.org item. */
-export const resolveWaybackItem = async (url: string): Promise<WaybackItem> =>
-  resolveNthWaybackItem(url, 0)
+  timestamp: string,
+): Promise<WaybackItem> => lookupWaybackItem(await lookupCdxAt(url, timestamp))
 
 const downloadExact = async (url: string): Promise<Buffer> => {
   const response = await fetchWithRetries(url, {
@@ -293,21 +254,6 @@ export const lookupPartitionCdxSha1 = (list: Buffer, item: string): Buffer => {
     }
   }
   throw new Error(`item ${item} is not in the wayback partition`)
-}
-
-const sameUrl = (a: string, b: string): boolean => {
-  if (a === b) {
-    return true
-  }
-  try {
-    const left = new URL(a)
-    const right = new URL(b)
-    left.hash = ""
-    right.hash = ""
-    return left.href === right.href
-  } catch {
-    return false
-  }
 }
 
 const toBase32 = (bytes: Buffer): string => {
@@ -401,11 +347,11 @@ export type VerifiedWaybackCapture = {
 export const verifyWaybackCapture = async (opts: {
   url: string;
   cacheDir: string;
-  /** 0-based index into captures that name an item, newest first. */
-  index?: number;
+  /** 14-digit Wayback capture time, `YYYYMMDDHHMMSS`. */
+  timestamp: string;
   mapBase?: string;
 }): Promise<VerifiedWaybackCapture> => {
-  const resolved = await resolveNthWaybackItem(opts.url, opts.index ?? 0)
+  const resolved = await resolveWaybackTimestamp(opts.url, opts.timestamp)
   console.log(
     `item ${resolved.item} capture ${resolved.timestamp} ${resolved.url}`,
   )

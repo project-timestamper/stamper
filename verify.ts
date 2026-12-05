@@ -37,8 +37,10 @@ type CliArgs = {
   cache: string;
   collection: string;
   command: Command;
-  /** 0-based index into captures that have a digest, newest first. */
+  /** 0-based index into Common Crawl captures, newest first. */
   capture: number | null;
+  /** 14-digit Wayback capture time. */
+  captureTimestamp: string | null;
   /** Write the verified capture payload here. */
   download: string | null;
   target: string;
@@ -50,7 +52,7 @@ const usage = (): void => {
   npx tsx verify.ts [--cache DIR] <hashlist>
   npx tsx verify.ts [--cache DIR] [--collection NAME] [--download=PATH] <url|magnet|.torrent-url>
   npx tsx verify.ts [--cache DIR] --collection ${COMMON_CRAWL_COLLECTION} [--capture N] [--download=PATH] <url>
-  npx tsx verify.ts [--cache DIR] --collection ${WAYBACK_COLLECTION} [--capture N] [--download=PATH] <url>
+  npx tsx verify.ts [--cache DIR] --collection ${WAYBACK_COLLECTION} --capture-timestamp YYYYMMDDHHMMSS [--download=PATH] <url>
   npx tsx verify.ts checkpoint
 
 <hashlist>  Verify a Project Timestamper hash list file against <hashlist>.ots.
@@ -66,13 +68,16 @@ const usage = (): void => {
 
             Collections: ${collectionNames().join(", ")}.
 
---capture N Verify the Nth most recent capture of <url> (N is 0-based;
-            the default is 0, the newest). Requires
-            --collection ${COMMON_CRAWL_COLLECTION} or ${WAYBACK_COLLECTION}.
-            Common Crawl skips revisits, then checks that capture's CDX block
-            and WARC payload. Wayback skips captures that are not yet in an
-            archive.org item, then checks that item's aggregate CDX and the
-            stored payload.
+--capture N Verify the Nth most recent Common Crawl capture of <url>
+            (N is 0-based; the default is 0, the newest). Requires
+            --collection ${COMMON_CRAWL_COLLECTION}. Skips revisits, then
+            checks that capture's CDX block and WARC payload.
+
+--capture-timestamp YYYYMMDDHHMMSS
+            Verify that Wayback capture of <url>. Requires
+            --collection ${WAYBACK_COLLECTION}. The time names the row. A
+            numeric position changes when a newer capture appears, and the
+            CDX API lists rows oldest first.
 
 --download=PATH
             Save the verified content to PATH. HTTP collections write the
@@ -96,6 +101,7 @@ const parseArgs = (argv: string[]): CliArgs => {
     collection: DEFAULT_COLLECTION,
     command: "hashlist",
     capture: null,
+    captureTimestamp: null,
     download: null,
     target: "my_file",
     help: false,
@@ -131,6 +137,18 @@ const parseArgs = (argv: string[]): CliArgs => {
       }
       args.capture = index
       i += 1
+    } else if (a === "--capture-timestamp") {
+      const raw = argv[i + 1]
+      if (raw === undefined) {
+        throw new Error("--capture-timestamp requires a 14-digit timestamp")
+      }
+      if (!/^\d{14}$/.test(raw)) {
+        throw new Error(
+          `--capture-timestamp requires a 14-digit timestamp, got "${raw}"`,
+        )
+      }
+      args.captureTimestamp = raw
+      i += 1
     } else if (a === "--download" || a.startsWith("--download=")) {
       const raw = a.startsWith("--download=")
         ? a.slice("--download=".length)
@@ -150,8 +168,15 @@ const parseArgs = (argv: string[]): CliArgs => {
   }
   const first = rest[0]
   if (args.collection === WAYBACK_COLLECTION) {
-    if (args.capture === null) {
-      args.capture = 0
+    if (args.capture !== null) {
+      throw new Error(
+        `--capture is for ${COMMON_CRAWL_COLLECTION}; ${WAYBACK_COLLECTION} uses --capture-timestamp`,
+      )
+    }
+    if (!args.help && args.captureTimestamp === null) {
+      throw new Error(
+        `${WAYBACK_COLLECTION} requires --capture-timestamp YYYYMMDDHHMMSS`,
+      )
     }
     if (rest.length > 1) {
       throw new Error(`${WAYBACK_COLLECTION} expects a single URL`)
@@ -181,9 +206,14 @@ const parseArgs = (argv: string[]): CliArgs => {
     args.command = "capture"
     return args
   }
+  if (args.captureTimestamp !== null) {
+    throw new Error(
+      `--capture-timestamp requires --collection ${WAYBACK_COLLECTION}`,
+    )
+  }
   if (args.capture !== null) {
     throw new Error(
-      `--capture requires --collection ${COMMON_CRAWL_COLLECTION} or ${WAYBACK_COLLECTION}`
+      `--capture requires --collection ${COMMON_CRAWL_COLLECTION}`,
     )
   }
   if (first === "checkpoint") {
@@ -225,12 +255,12 @@ const cmdCapture = async (args: CliArgs): Promise<void> => {
 }
 
 const cmdWayback = async (args: CliArgs): Promise<void> => {
-  if (args.capture === null) {
-    throw new Error("--capture requires a 0-based index")
+  if (args.captureTimestamp === null) {
+    throw new Error("--capture-timestamp requires a 14-digit timestamp")
   }
   const verified = await verifyWaybackCapture({
     url: args.target,
-    index: args.capture,
+    timestamp: args.captureTimestamp,
     cacheDir: args.cache,
   })
   if (args.download !== null) {
@@ -241,7 +271,7 @@ const cmdWayback = async (args: CliArgs): Promise<void> => {
   }
   const { capture, attestation } = verified
   console.log(
-    `Success! Capture ${args.capture} (${capture.url} at ${capture.timestamp}) is in ${verified.item}, its CDX SHA-1 is attested by Bitcoin block ${attestation.height} (${attestation.hash}) as of ${formatTime(attestation.time)}, and the payload SHA-1 matches ${verified.contentDigest}`
+    `Success! Capture ${capture.timestamp} (${capture.url}) is in ${verified.item}, its CDX SHA-1 is attested by Bitcoin block ${attestation.height} (${attestation.hash}) as of ${formatTime(attestation.time)}, and the payload SHA-1 matches ${verified.contentDigest}`
   )
 }
 
