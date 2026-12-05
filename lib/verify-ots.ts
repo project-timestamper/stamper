@@ -1,7 +1,7 @@
 import path from "node:path"
 import fs from "node:fs"
 import { connectSome, DEFAULT_SERVERS, type ElectrumClient } from "./electrum.ts"
-import { CHECKPOINT, HeaderStore, syncHeaders } from "./headers.ts"
+import { CHECKPOINT, HeaderStore, headerCacheIsFresh, syncHeaders } from "./headers.ts"
 import { hashData, isBitcoinLeaf, isPendingLeaf, parseOts } from "./ots.ts"
 
 export type OtsVerifySuccess = {
@@ -97,13 +97,20 @@ export const verifyDetachedOts = async (
     ...bitcoinAttestations.map(({ attestation }) => attestation.height)
   )
   let chain = store.load()
-  if (chain.tipHeight >= neededHeight) {
-    console.log(`header cache covers block ${neededHeight}; skipping Electrum`)
+  const coversProof = chain.tipHeight >= neededHeight
+  if (headerCacheIsFresh(chain) && coversProof) {
+    const tip = chain.at(chain.tipHeight)
+    console.log(
+      `header cache tip ${chain.tipHeight} is from ${new Date(tip.time * 1000).toISOString()}; skipping Electrum`
+    )
   } else {
     if (chain.count === 0) {
-      console.log(`no header cache; need block ${neededHeight}`)
+      console.log("no header cache; updating")
     } else {
-      console.log(`header cache ends at ${chain.tipHeight}; need block ${neededHeight}`)
+      const tip = chain.at(chain.tipHeight)
+      console.log(
+        `header cache tip ${chain.tipHeight} is from ${new Date(tip.time * 1000).toISOString()}; updating`
+      )
     }
     chain = await syncHeaders(store)
   }

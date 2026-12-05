@@ -425,6 +425,17 @@ type HeaderQuorum = {
 const headerIsRecent = (header: BlockHeader, nowSec: number): boolean =>
   header.time >= nowSec - RECENT_SECONDS
 
+/** True when the cached tip was mined within the last 24 hours. */
+export const headerCacheIsFresh = (
+  chain: HeaderChain,
+  nowSec = Math.floor(Date.now() / 1000)
+): boolean => {
+  if (chain.count === 0) {
+    return false
+  }
+  return headerIsRecent(chain.at(chain.tipHeight), nowSec)
+}
+
 const findRecentQuorum = async (
   { timeoutMs, log }: { timeoutMs: number; log: LogFn }
 ): Promise<HeaderQuorum> => {
