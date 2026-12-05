@@ -6,6 +6,10 @@ import {
   verifyNthRecentCapture,
 } from "./lib/common_crawl.ts"
 import {
+  WAYBACK_COLLECTION,
+  verifyWaybackCapture,
+} from "./lib/wayback.ts"
+import {
   DEFAULT_COLLECTION,
   collectionNames,
 } from "./lib/collections.ts"
@@ -27,7 +31,7 @@ import {
 
 const here = path.dirname(fileURLToPath(import.meta.url))
 
-type Command = "checkpoint" | "hashlist" | "work" | "capture"
+type Command = "checkpoint" | "hashlist" | "work" | "capture" | "wayback"
 
 type CliArgs = {
   cache: string;
@@ -46,6 +50,7 @@ const usage = (): void => {
   npx tsx verify.ts [--cache DIR] <hashlist>
   npx tsx verify.ts [--cache DIR] [--collection NAME] [--download=PATH] <url|magnet|.torrent-url>
   npx tsx verify.ts [--cache DIR] --collection ${COMMON_CRAWL_COLLECTION} [--capture N] [--download=PATH] <url>
+  npx tsx verify.ts [--cache DIR] --collection ${WAYBACK_COLLECTION} [--capture N] [--download=PATH] <url>
   npx tsx verify.ts checkpoint
 
 <hashlist>  Verify a Project Timestamper hash list file against <hashlist>.ots.
@@ -61,19 +66,25 @@ const usage = (): void => {
 
             Collections: ${collectionNames().join(", ")}.
 
---capture N Verify the Nth most recent Common Crawl capture of <url> that
-            has a payload digest (N is 0-based; the default is 0, the newest
-            such capture). Revisits are skipped. Requires
-            --collection ${COMMON_CRAWL_COLLECTION}. Checks the capture's CDX
-            block against that crawl's shard hash list and .ots proof, then
-            checks the WARC payload SHA-1 against the CDX digest.
+--capture N Verify the Nth most recent capture of <url> (N is 0-based;
+            the default is 0, the newest). Requires
+            --collection ${COMMON_CRAWL_COLLECTION} or ${WAYBACK_COLLECTION}.
+            Common Crawl skips revisits, then checks that capture's CDX block
+            and WARC payload. Wayback skips captures that are not yet in an
+            archive.org item, then checks that item's aggregate CDX and the
+            stored payload.
 
 --download=PATH
             Save the verified content to PATH. HTTP collections write the
             hashed bytes (gunzipped when the collection requires it). A
             one-file torrent is copied to PATH; a multi-file torrent is
-            copied into PATH as a directory. A Common Crawl capture writes
-            its payload.
+            copied into PATH as a directory. A Common Crawl or Wayback
+            capture writes its payload.
+
+${WAYBACK_COLLECTION}
+            Resolve <url> to its archive.org item, prove that item's
+            aggregate CDX SHA-1 in wayback_cdx_map, then check the capture
+            payload against the digest in that CDX.
 
 checkpoint  Walk every header from genesis to the SPV checkpoint.
 `)
@@ -138,6 +149,22 @@ const parseArgs = (argv: string[]): CliArgs => {
     }
   }
   const first = rest[0]
+  if (args.collection === WAYBACK_COLLECTION) {
+    if (args.capture === null) {
+      args.capture = 0
+    }
+    if (rest.length > 1) {
+      throw new Error(`${WAYBACK_COLLECTION} expects a single URL`)
+    }
+    if (!args.help && first === undefined) {
+      throw new Error(`${WAYBACK_COLLECTION} requires a URL`)
+    }
+    if (first !== undefined) {
+      args.target = first
+    }
+    args.command = "wayback"
+    return args
+  }
   if (args.collection === COMMON_CRAWL_COLLECTION) {
     if (args.capture === null) {
       args.capture = 0
@@ -156,7 +183,7 @@ const parseArgs = (argv: string[]): CliArgs => {
   }
   if (args.capture !== null) {
     throw new Error(
-      `--capture requires --collection ${COMMON_CRAWL_COLLECTION}`
+      `--capture requires --collection ${COMMON_CRAWL_COLLECTION} or ${WAYBACK_COLLECTION}`
     )
   }
   if (first === "checkpoint") {
@@ -168,9 +195,10 @@ const parseArgs = (argv: string[]): CliArgs => {
   if (
     args.download !== null &&
     args.command !== "work" &&
-    args.command !== "capture"
+    args.command !== "capture" &&
+    args.command !== "wayback"
   ) {
-    throw new Error("--download requires a work URL or a Common Crawl capture")
+    throw new Error("--download requires a work URL or a capture URL")
   }
   return args
 }
@@ -193,6 +221,27 @@ const cmdCapture = async (args: CliArgs): Promise<void> => {
   }
   console.log(
     `Success! Capture ${args.capture} (${capture.url} at ${capture.timestamp}) is in ${verified.crawl}, its CDX block is attested by Bitcoin block ${attestation.height} (${attestation.hash}) as of ${formatTime(attestation.time)}, and the WARC payload SHA-1 matches ${verified.warcDigest}`
+  )
+}
+
+const cmdWayback = async (args: CliArgs): Promise<void> => {
+  if (args.capture === null) {
+    throw new Error("--capture requires a 0-based index")
+  }
+  const verified = await verifyWaybackCapture({
+    url: args.target,
+    index: args.capture,
+    cacheDir: args.cache,
+  })
+  if (args.download !== null) {
+    const dest = path.resolve(args.download)
+    await mkdir(path.dirname(dest), { recursive: true })
+    await writeFile(dest, verified.payload)
+    console.log(`saved ${verified.payload.length} bytes to ${dest}`)
+  }
+  const { capture, attestation } = verified
+  console.log(
+    `Success! Capture ${args.capture} (${capture.url} at ${capture.timestamp}) is in ${verified.item}, its CDX SHA-1 is attested by Bitcoin block ${attestation.height} (${attestation.hash}) as of ${formatTime(attestation.time)}, and the payload SHA-1 matches ${verified.contentDigest}`
   )
 }
 
@@ -289,6 +338,8 @@ const main = async (): Promise<void> => {
   }
   if (args.command === "checkpoint") {
     await cmdCheckpoint()
+  } else if (args.command === "wayback") {
+    await cmdWayback(args)
   } else if (args.command === "capture") {
     await cmdCapture(args)
   } else if (args.command === "work") {
